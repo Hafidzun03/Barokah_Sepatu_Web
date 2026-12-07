@@ -6,13 +6,10 @@ import {
   ShoppingBag, 
   Search, 
   User, 
-  Menu, 
-  X, 
   ShieldCheck, 
   Package, 
   LogOut, 
   ChevronDown,
-  ArrowRight,
   Heart
 } from 'lucide-react';
 import { sampleCategories } from '../data/sampleProducts';
@@ -25,7 +22,6 @@ export const Navbar = () => {
   const { totalWishlist } = useWishlist();
   const [categories, setCategories] = useState(sampleCategories);
   const [searchTerm, setSearchTerm] = useState('');
-  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [userDropdownOpen, setUserDropdownOpen] = useState(false);
   const [categoryDropdownOpen, setCategoryDropdownOpen] = useState(false);
   const navigate = useNavigate();
@@ -40,17 +36,16 @@ export const Navbar = () => {
     e.preventDefault();
     if (searchTerm.trim()) {
       navigate(`/shop?q=${encodeURIComponent(searchTerm.trim())}`);
-      setMobileMenuOpen(false);
     }
   };
 
   return (
     <header className="navbar-sticky">
       {/* Main Navigation Bar */}
-      <div className="container" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '16px 24px', gap: '24px' }}>
+      <div className="container navbar-inner" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '16px 24px', gap: '24px' }}>
         
         {/* Brand Logo (Stitch Kinetic Luxury Aesthetic) */}
-        <Link to="/" style={{ display: 'flex', alignItems: 'center', gap: '12px', textDecoration: 'none' }}>
+        <Link to="/" className="navbar-brand" style={{ display: 'flex', alignItems: 'center', gap: '12px', textDecoration: 'none', flexShrink: 0 }}>
           <div style={{
             width: '38px',
             height: '38px',
@@ -63,18 +58,20 @@ export const Navbar = () => {
             fontWeight: '900',
             fontFamily: 'var(--font-heading)',
             fontSize: '1.2rem',
-            letterSpacing: '-1px'
+            letterSpacing: '-1px',
+            flexShrink: 0
           }}>
             B
           </div>
           <div>
-            <div style={{
+            <div className="navbar-brand-title" style={{
               fontSize: '1.35rem',
               fontWeight: '900',
               letterSpacing: '-0.04em',
               color: '#080808',
               fontFamily: 'var(--font-heading)',
-              lineHeight: '1'
+              lineHeight: '1',
+              whiteSpace: 'nowrap'
             }}>
               BAROKAH<span style={{ color: '#080808' }}>SHOES</span>
             </div>
@@ -197,7 +194,7 @@ export const Navbar = () => {
         </nav>
 
         {/* Right Actions: Wishlist, Cart & Profile (Matching User Image) */}
-        <div style={{ display: 'flex', alignItems: 'center', gap: '16px' }}>
+        <div className="navbar-actions" style={{ display: 'flex', alignItems: 'center', gap: '16px' }}>
           
           {/* 1. Wishlist / Favorit Icon (Heart with Black Badge) */}
           <Link
@@ -508,64 +505,8 @@ export const Navbar = () => {
               </div>
             )}
           </div>
-
-          {/* Mobile Menu Button — shown via CSS on mobile only */}
-          <button
-            onClick={() => setMobileMenuOpen(!mobileMenuOpen)}
-            className="mobile-toggle"
-            aria-label="Menu"
-          >
-            {mobileMenuOpen ? <X size={22} /> : <Menu size={22} />}
-          </button>
         </div>
       </div>
-
-      {/* Mobile Drawer */}
-      {mobileMenuOpen && (
-        <div style={{ backgroundColor: '#ffffff', padding: '16px 20px', borderTop: '1px solid #e5e5e5' }}>
-          <form onSubmit={handleSearchSubmit} style={{ marginBottom: '16px' }}>
-            <input
-              type="text"
-              placeholder="CARI SEPATU..."
-              value={searchTerm}
-              onChange={(e) => setSearchTerm(e.target.value)}
-              className="form-input"
-            />
-          </form>
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '12px', fontWeight: '700', textTransform: 'uppercase' }}>
-            <Link to="/" onClick={() => setMobileMenuOpen(false)}>Beranda</Link>
-            <Link to="/shop" onClick={() => setMobileMenuOpen(false)}>Katalog Semua Sepatu</Link>
-            <Link to="/orders" onClick={() => setMobileMenuOpen(false)}>Pesanan Saya</Link>
-            {isAdmin && <Link to="/admin" onClick={() => setMobileMenuOpen(false)}>Admin Panel</Link>}
-            {user ? (
-              <button
-                onClick={async () => {
-                  setMobileMenuOpen(false);
-                  await signOut();
-                  navigate('/');
-                }}
-                style={{
-                  textAlign: 'left',
-                  background: 'none',
-                  border: 'none',
-                  padding: 0,
-                  color: '#ba1a1a',
-                  fontWeight: '700',
-                  textTransform: 'uppercase',
-                  cursor: 'pointer',
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: '8px'
-                }}
-              >
-                <LogOut size={16} /> Keluar Akun
-              </button>
-            ) : (
-              <Link to="/login" onClick={() => setMobileMenuOpen(false)} style={{ color: '#080808' }}>Masuk / Daftar</Link>
-            )}
-          </div>
-        </div>
-      )}
     </header>
   );
 };

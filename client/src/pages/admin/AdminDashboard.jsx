@@ -28,6 +28,7 @@ import {
   Search,
   Bell,
   Plus,
+  Calendar,
   ChevronDown,
   AlertTriangle,
   Download,
@@ -45,6 +46,7 @@ import {
   Ruler,
   Check,
   X,
+  Menu,
   RefreshCw,
   Sparkles,
   MessageSquare
@@ -152,10 +154,15 @@ export const AdminDashboard = ({ initialNav = 'dashboard' }) => {
   };
 
   const [activeNav, setActiveNav] = useState(getInitialNav);
-  const [timeframe, setTimeframe] = useState('month'); // 'month' | 'week' | 'today'
+  const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
+  const [timeframe, setTimeframe] = useState('all'); // 'all' | 'month' | 'week' | 'today' | 'yesterday' | 'custom'
+  const [startDate, setStartDate] = useState('');
+  const [endDate, setEndDate] = useState('');
   const [isDashboardExportOpen, setIsDashboardExportOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [orders, setOrders] = useState([]);
+  const [rawOrdersData, setRawOrdersData] = useState([]);
+  const [rawCustomersData, setRawCustomersData] = useState([]);
   const [hoveredBarIndex, setHoveredBarIndex] = useState(null);
   const [statsLoading, setStatsLoading] = useState(true);
 
@@ -290,7 +297,7 @@ export const AdminDashboard = ({ initialNav = 'dashboard' }) => {
         const adminDb = (await getAdminClient()) || supabase;
         // Parallel fetch for all needed data from real database
         const [ordersRes, productsRes, variantsRes, customersRes, paymentsRes, categoriesRes] = await Promise.all([
-          adminDb.from('orders').select('id, total, order_status, payment_method, created_at, payment_status'),
+          adminDb.from('orders').select('id, order_number, total, order_status, payment_method, created_at, payment_status'),
           adminDb.from('products').select('id, is_active'),
           adminDb.from('product_variants').select('id, stock, sku, size, product_id, products(name)'),
           adminDb.from('profiles').select('id, created_at'),
@@ -298,12 +305,21 @@ export const AdminDashboard = ({ initialNav = 'dashboard' }) => {
           adminDb.from('categories').select('id'),
         ]);
 
-        const allOrders = ordersRes.data || [];
+        let allOrders = ordersRes.data || [];
+        if ((ordersRes.error || allOrders.length === 0) && adminDb !== supabase) {
+          const fallbackRes = await supabase
+            .from('orders')
+            .select('id, order_number, total, order_status, payment_method, created_at, payment_status');
+          if (fallbackRes.data?.length) allOrders = fallbackRes.data;
+        }
         const allProducts = productsRes.data || [];
         const allVariants = variantsRes.data || [];
         const allCustomers = customersRes.data || [];
         const allPayments = paymentsRes.data || [];
         const allCategories = categoriesRes.data || [];
+
+        setRawOrdersData(allOrders);
+        setRawCustomersData(allCustomers);
 
         // Categories count
         const totalCategories = allCategories.length;
@@ -313,8 +329,13 @@ export const AdminDashboard = ({ initialNav = 'dashboard' }) => {
           ['menunggu_konfirmasi', 'menunggu_pembayaran', 'diproses'].includes(o.order_status || o.status)
         ).length;
 
-        // Revenue: sum of completed orders
-        const completedOrders = allOrders.filter(o => ['selesai', 'completed', 'dikirim'].includes(o.order_status || o.status));
+        // Revenue: sum of paid/processed/shipped/completed non-cancelled orders
+        const completedOrders = allOrders.filter(o => {
+          const st = String(o.order_status || o.status || '').toLowerCase();
+          const ps = String(o.payment_status || '').toLowerCase();
+          if (st === 'dibatalkan' || st === 'cancelled' || ps === 'gagal' || ps === 'dikembalikan') return false;
+          return ps === 'lunas' || ['selesai', 'completed', 'dikirim', 'diproses'].includes(st);
+        });
         const totalRevenue = completedOrders.reduce((sum, o) => sum + (Number(o.total || o.total_amount) || 0), 0);
 
         // Orders count
@@ -463,8 +484,9 @@ export const AdminDashboard = ({ initialNav = 'dashboard' }) => {
   }, []);
 
   const handleStatusChange = async (orderNumber, newStatus) => {
-    const updated = orders.map(o => o.order_number === orderNumber ? { ...o, status: newStatus } : o);
+    const updated = orders.map(o => o.order_number === orderNumber ? { ...o, status: newStatus, order_status: newStatus } : o);
     setOrders(updated);
+    setRawOrdersData(prev => prev.map(o => o.order_number === orderNumber ? { ...o, order_status: newStatus, status: newStatus } : o));
     localStorage.setItem('barokah_orders', JSON.stringify(updated));
 
     if (isSupabaseConfigured) {
@@ -501,6 +523,9 @@ export const AdminDashboard = ({ initialNav = 'dashboard' }) => {
               paid_at: new Date().toISOString(),
               updated_at: new Date().toISOString()
             }).eq('id', item.order_id);
+
+            setOrders(prev => prev.map(o => o.id === item.order_id ? { ...o, payment_status: 'lunas', order_status: 'diproses', status: 'diproses' } : o));
+            setRawOrdersData(prev => prev.map(o => o.id === item.order_id ? { ...o, payment_status: 'lunas', order_status: 'diproses', status: 'diproses' } : o));
           }
         }
       } catch (err) { console.warn('Dashboard verify error:', err); }
@@ -544,23 +569,308 @@ export const AdminDashboard = ({ initialNav = 'dashboard' }) => {
   const displayName = profile?.full_name || user?.email?.split('@')[0] || 'Ika';
   const initials = displayName.slice(0, 2).toUpperCase();
   const todayDateStr = new Date().toLocaleDateString('id-ID', { day: 'numeric', month: 'long', year: 'numeric' });
+  const todayYMD = (() => {
+    const d = new Date();
+    const y = d.getFullYear();
+    const m = String(d.getMonth() + 1).padStart(2, '0');
+    const day = String(d.getDate()).padStart(2, '0');
+    return `${y}-${m}-${day}`;
+  })();
 
-  // 7-Day sales bar chart — uses real data from dashboardStats
-  const weeklyData = dashboardStats.weeklyData;
+  const toLocalYMD = (dateInput) => {
+    if (!dateInput) return '';
+    const d = new Date(dateInput);
+    if (Number.isNaN(d.getTime())) return '';
+    const y = d.getFullYear();
+    const m = String(d.getMonth() + 1).padStart(2, '0');
+    const day = String(d.getDate()).padStart(2, '0');
+    return `${y}-${m}-${day}`;
+  };
 
-  // Filtered orders list
+  const formatShortID = (ymd) => {
+    if (!ymd) return '';
+    const [y, m, d] = ymd.split('-').map(Number);
+    const dt = new Date(y, (m || 1) - 1, d || 1);
+    return dt.toLocaleDateString('id-ID', { day: 'numeric', month: 'short', year: 'numeric' });
+  };
+
+  const formatPaymentMethodLabel = (m) => {
+    if (!m || m === '-') return '-';
+    const clean = String(m)
+      .replace(/transfer_bank/gi, 'Transfer Bank')
+      .replace(/\bcod\b/gi, 'COD')
+      .replace(/ewallet/gi, 'QRIS / E-Wallet');
+    return clean;
+  };
+
+  // Active Date Filter Bounds
+  const dateBounds = useMemo(() => {
+    const now = new Date();
+    const makeDayStart = (dt) => new Date(dt.getFullYear(), dt.getMonth(), dt.getDate(), 0, 0, 0, 0);
+    const makeDayEnd = (dt) => new Date(dt.getFullYear(), dt.getMonth(), dt.getDate(), 23, 59, 59, 999);
+    const parseYMD = (ymd) => {
+      const [y, m, d] = ymd.split('-').map(Number);
+      return new Date(y, (m || 1) - 1, d || 1);
+    };
+
+    if (timeframe === 'today') {
+      return {
+        start: makeDayStart(now),
+        end: makeDayEnd(now),
+        label: `Hari Ini (${todayDateStr})`,
+        shortLabel: 'Hari Ini',
+      };
+    }
+    if (timeframe === 'yesterday') {
+      const yest = new Date(now);
+      yest.setDate(yest.getDate() - 1);
+      return {
+        start: makeDayStart(yest),
+        end: makeDayEnd(yest),
+        label: `Kemarin (${yest.toLocaleDateString('id-ID', { day: 'numeric', month: 'short', year: 'numeric' })})`,
+        shortLabel: 'Kemarin',
+      };
+    }
+    if (timeframe === 'week') {
+      const s = new Date(now);
+      s.setDate(s.getDate() - 6);
+      return {
+        start: makeDayStart(s),
+        end: makeDayEnd(now),
+        label: '7 Hari Terakhir',
+        shortLabel: '7 Hari',
+      };
+    }
+    if (timeframe === 'month') {
+      const s = new Date(now.getFullYear(), now.getMonth(), 1);
+      return {
+        start: makeDayStart(s),
+        end: makeDayEnd(now),
+        label: `Bulan Ini (${now.toLocaleDateString('id-ID', { month: 'long', year: 'numeric' })})`,
+        shortLabel: 'Bulan Ini',
+      };
+    }
+    if (timeframe === 'custom' && (startDate || endDate)) {
+      let sStr = startDate || endDate;
+      let eStr = endDate || startDate;
+      if (sStr > eStr) [sStr, eStr] = [eStr, sStr];
+      const sDate = parseYMD(sStr);
+      const eDate = parseYMD(eStr);
+      const label = sStr === eStr
+        ? `Tanggal ${formatShortID(sStr)}`
+        : `${formatShortID(sStr)} – ${formatShortID(eStr)}`;
+      return {
+        start: makeDayStart(sDate),
+        end: makeDayEnd(eDate),
+        label,
+        shortLabel: label,
+      };
+    }
+    return {
+      start: null,
+      end: null,
+      label: `Semua Waktu (s/d ${todayDateStr})`,
+      shortLabel: 'Semua Waktu',
+    };
+  }, [timeframe, startDate, endDate, todayDateStr]);
+
+  const isDateInBounds = (dateVal, bounds = dateBounds) => {
+    if (!bounds.start && !bounds.end) return true;
+    if (!dateVal) return false;
+    const t = new Date(dateVal).getTime();
+    if (Number.isNaN(t)) return false;
+    if (bounds.start && t < bounds.start.getTime()) return false;
+    if (bounds.end && t > bounds.end.getTime()) return false;
+    return true;
+  };
+
+  // Period-filtered KPI & Chart Stats (instant reaction when adjusting dates)
+  const periodStats = useMemo(() => {
+    const mergedMap = new Map();
+    rawOrdersData.forEach((o, i) => {
+      const key = o.id || o.order_number || `raw-${i}`;
+      mergedMap.set(key, o);
+    });
+    orders.forEach((o, i) => {
+      const key = o.id || o.order_number || `ord-${i}`;
+      const existing = mergedMap.get(key) || {};
+      mergedMap.set(key, { ...existing, ...o });
+    });
+    const sourceOrders = Array.from(mergedMap.values());
+
+    const isCancelledOrder = (o) => {
+      const st = String(o.order_status || o.status || '').toLowerCase();
+      const ps = String(o.payment_status || '').toLowerCase();
+      return st === 'dibatalkan' || st === 'cancelled' || ps === 'gagal' || ps === 'dikembalikan';
+    };
+
+    const isConfirmedRevenueOrder = (o) => {
+      if (isCancelledOrder(o)) return false;
+      const st = String(o.order_status || o.status || '').toLowerCase();
+      const ps = String(o.payment_status || '').toLowerCase();
+      return ps === 'lunas' || ['selesai', 'completed', 'dikirim', 'diproses'].includes(st);
+    };
+
+    const scopedOrders = sourceOrders.filter(o => isDateInBounds(o.created_at));
+    const confirmedOrders = scopedOrders.filter(isConfirmedRevenueOrder);
+    const totalRevenue = confirmedOrders.reduce((sum, o) => sum + (Number(o.total ?? o.total_amount) || 0), 0);
+    const activeGrossOrders = scopedOrders.filter(o => !isCancelledOrder(o));
+    const grossRevenue = activeGrossOrders.reduce((sum, o) => sum + (Number(o.total ?? o.total_amount) || 0), 0);
+    const pendingRevenue = Math.max(0, grossRevenue - totalRevenue);
+    const totalOrders = scopedOrders.length;
+    const completedCount = confirmedOrders.length;
+    const pendingVerificationInPeriod = scopedOrders.filter(o =>
+      ['menunggu_konfirmasi', 'menunggu_pembayaran'].includes(o.order_status || o.status) ||
+      o.payment_status === 'menunggu_verifikasi'
+    ).length;
+
+    const newCustomersInPeriod = rawCustomersData.filter(c => {
+      if (dateBounds.start || dateBounds.end) return isDateInBounds(c.created_at);
+      const nowDate = new Date();
+      const firstOfMonth = new Date(nowDate.getFullYear(), nowDate.getMonth(), 1).toISOString();
+      return (c.created_at || '') >= firstOfMonth;
+    }).length;
+
+    // Build chart days based on selected range (or last 7 days when 'all' / 'month' / 'week' / single day)
+    const dayShortNames = ['Min', 'Sen', 'Sel', 'Rab', 'Kam', 'Jum', 'Sab'];
+    const anchorEnd = dateBounds.end ? new Date(dateBounds.end) : new Date();
+    const chartDates = [];
+
+    if (timeframe === 'custom' && dateBounds.start && dateBounds.end) {
+      const sDay = new Date(dateBounds.start.getFullYear(), dateBounds.start.getMonth(), dateBounds.start.getDate());
+      const eDay = new Date(dateBounds.end.getFullYear(), dateBounds.end.getMonth(), dateBounds.end.getDate());
+      const diffDays = Math.round((eDay - sDay) / (1000 * 60 * 60 * 24));
+      if (diffDays === 0) {
+        // Single day selected: show 7-day window ending on selected day so user sees trend context
+        for (let i = 6; i >= 0; i--) {
+          const d = new Date(eDay);
+          d.setDate(d.getDate() - i);
+          chartDates.push(d);
+        }
+      } else {
+        const count = Math.min(diffDays + 1, 10);
+        const startCursor = new Date(eDay);
+        startCursor.setDate(startCursor.getDate() - (count - 1));
+        for (let i = 0; i < count; i++) {
+          const d = new Date(startCursor);
+          d.setDate(d.getDate() + i);
+          chartDates.push(d);
+        }
+      }
+    } else {
+      const eDay = new Date(anchorEnd.getFullYear(), anchorEnd.getMonth(), anchorEnd.getDate());
+      for (let i = 6; i >= 0; i--) {
+        const d = new Date(eDay);
+        d.setDate(d.getDate() - i);
+        chartDates.push(d);
+      }
+    }
+
+    const chartDayYmds = chartDates.map(d => toLocalYMD(d));
+    const dayRevenueMap = {};
+    const dayOrderCountMap = {};
+    chartDayYmds.forEach(ymd => {
+      dayRevenueMap[ymd] = 0;
+      dayOrderCountMap[ymd] = 0;
+    });
+
+    const chartOrderPool = sourceOrders.filter(o => {
+      const ymd = toLocalYMD(o.created_at);
+      return ymd && Object.prototype.hasOwnProperty.call(dayRevenueMap, ymd);
+    });
+
+    chartOrderPool.forEach(o => {
+      const ymd = toLocalYMD(o.created_at);
+      if (isConfirmedRevenueOrder(o)) {
+        dayRevenueMap[ymd] += Number(o.total ?? o.total_amount) || 0;
+      }
+      dayOrderCountMap[ymd] += 1;
+    });
+
+    const amounts = chartDayYmds.map(ymd => dayRevenueMap[ymd]);
+    const maxAmount = Math.max(...amounts, 1);
+    const peakIdx = amounts.indexOf(maxAmount);
+    const totalChartRev = amounts.reduce((s, v) => s + v, 0);
+    const chartAvg = chartDates.length > 0 ? Math.round(totalChartRev / chartDates.length) : 0;
+    const totalChartUnits = chartOrderPool.length;
+
+    const methodPool = scopedOrders.length > 0 ? scopedOrders : chartOrderPool;
+    const methodCount = {};
+    methodPool.forEach(o => {
+      const m = o.payment_method || 'Lainnya';
+      methodCount[m] = (methodCount[m] || 0) + 1;
+    });
+    const dominantMethod = Object.entries(methodCount).sort((a, b) => b[1] - a[1])[0]?.[0] || '-';
+    const dominantPct = dominantMethod !== '-' && methodPool.length > 0
+      ? Math.round((methodCount[dominantMethod] / methodPool.length) * 100)
+      : 0;
+
+    const selectedSingleYmd = (timeframe === 'custom' && startDate && (!endDate || startDate === endDate))
+      ? startDate
+      : null;
+
+    const chartData = chartDates.map((d, idx) => {
+      const ymd = chartDayYmds[idx];
+      const amount = dayRevenueMap[ymd] || 0;
+      const dd = String(d.getDate()).padStart(2, '0');
+      const mm = String(d.getMonth() + 1).padStart(2, '0');
+      return {
+        key: ymd,
+        day: `${dayShortNames[d.getDay()]}`,
+        dateTag: `${dd}/${mm}`,
+        amount,
+        ordersCount: dayOrderCountMap[ymd] || 0,
+        shortVal: amount > 0
+          ? (amount >= 1000000 ? `Rp ${(amount / 1000000).toFixed(1)}jt` : `Rp ${Math.round(amount / 1000)}rb`)
+          : 'Rp 0',
+        height: Math.max(Math.round((amount / maxAmount) * 195), amount > 0 ? 14 : 0),
+        isPeak: selectedSingleYmd ? ymd === selectedSingleYmd : (idx === peakIdx && amount > 0),
+        isSelectedDay: selectedSingleYmd === ymd,
+      };
+    });
+
+    const peakItem = chartData[peakIdx];
+
+    return {
+      totalRevenue,
+      pendingRevenue,
+      grossRevenue,
+      totalOrders,
+      completedCount,
+      pendingVerification: timeframe === 'all' ? dashboardStats.pendingVerification : pendingVerificationInPeriod,
+      newCustomersInPeriod,
+      chartData,
+      chartAvg,
+      chartPeak: Math.max(...amounts, 0),
+      chartPeakLabel: peakItem && Math.max(...amounts, 0) > 0 ? `${peakItem.day} ${peakItem.dateTag}` : '-',
+      chartUnits: totalChartUnits,
+      dominantPaymentMethod: dominantMethod !== '-' ? `${dominantMethod} (${dominantPct}%)` : '-',
+    };
+  }, [rawOrdersData, rawCustomersData, orders, dashboardStats.pendingVerification, timeframe, startDate, endDate, dateBounds]);
+
+  // Chart data
+  const weeklyData = periodStats.chartData;
+
+  // Filtered orders list (respects date filter + search query)
   const filteredOrders = useMemo(() => {
-    if (!searchQuery.trim()) return orders;
-    const q = searchQuery.toLowerCase();
-    return orders.filter(o => 
-      (o.order_number || '').toLowerCase().includes(q) ||
-      (o.recipient_name || '').toLowerCase().includes(q) ||
-      (o.phone_number || '').includes(q)
-    );
-  }, [orders, searchQuery]);
+    return orders.filter(o => {
+      if (!isDateInBounds(o.created_at)) return false;
+      if (searchQuery.trim()) {
+        const q = searchQuery.toLowerCase();
+        const match =
+          (o.order_number || '').toLowerCase().includes(q) ||
+          (o.recipient_name || '').toLowerCase().includes(q) ||
+          (o.phone_number || '').includes(q);
+        if (!match) return false;
+      }
+      return true;
+    });
+  }, [orders, searchQuery, dateBounds]);
 
-  // Fallback mock orders if none placed yet
-  const displayOrders = filteredOrders.length > 0 ? filteredOrders : [
+  const hasActiveFilter = timeframe !== 'all' || Boolean(searchQuery.trim());
+
+  // Only show fallback mock orders when store has zero orders and no filter is active
+  const displayOrders = (filteredOrders.length > 0 || hasActiveFilter) ? filteredOrders : [
     {
       order_number: 'BKH-9842',
       recipient_name: 'Dimas Bagus',
@@ -611,38 +921,29 @@ export const AdminDashboard = ({ initialNav = 'dashboard' }) => {
     }
   ];
 
-  const timeframeLabel = timeframe === 'today' ? 'Hari Ini' : timeframe === 'week' ? '7 Hari Terakhir' : 'Bulan Ini';
-
-  const formatPaymentMethodLabel = (m) => {
-    if (!m || m === '-') return '-';
-    const clean = String(m)
-      .replace(/transfer_bank/gi, 'Transfer Bank')
-      .replace(/\bcod\b/gi, 'COD')
-      .replace(/ewallet/gi, 'QRIS / E-Wallet');
-    return clean;
-  };
+  const timeframeLabel = dateBounds.label;
 
   const handleDashboardExport = (format) => {
     setIsDashboardExportOpen(false);
     const dateStamp = new Date().toISOString().slice(0, 10);
     const baseFilename = `Laporan_Dashboard_Barokah_${timeframe}_${dateStamp}`;
 
-    const cleanDominantMethod = formatPaymentMethodLabel(dashboardStats.dominantPaymentMethod);
+    const cleanDominantMethod = formatPaymentMethodLabel(periodStats.dominantPaymentMethod);
 
     const reportConfig = {
       title: 'LAPORAN EKSEKUTIF DASHBOARD & OPERASIONAL TOKO',
       docNumber: `BKH-DSH/${new Date().getFullYear()}/${timeframe.toUpperCase()}`,
-      periodLabel: `${timeframeLabel} (${todayDateStr})`,
+      periodLabel: timeframeLabel,
       kpis: [
         {
           label: 'TOTAL OMZET',
-          value: formatIDR(dashboardStats.totalRevenue),
-          sub: `Dari ${dashboardStats.totalOrders} pesanan`
+          value: formatIDR(periodStats.totalRevenue),
+          sub: `${periodStats.completedCount} selesai dari ${periodStats.totalOrders} pesanan`
         },
         {
           label: 'TOTAL PESANAN',
-          value: `${dashboardStats.totalOrders} Pesanan`,
-          sub: `+${dashboardStats.todayOrders} Hari Ini (${dashboardStats.pendingVerification} Verif)`
+          value: `${periodStats.totalOrders} Pesanan`,
+          sub: `${periodStats.pendingVerification} Menunggu Verifikasi`
         },
         {
           label: 'PRODUK AKTIF',
@@ -652,34 +953,34 @@ export const AdminDashboard = ({ initialNav = 'dashboard' }) => {
         {
           label: 'TOTAL PELANGGAN',
           value: `${dashboardStats.totalCustomers} Member`,
-          sub: `+${dashboardStats.newCustomersThisMonth} Member Bulan Ini`
+          sub: `+${periodStats.newCustomersInPeriod} Member Periode Ini`
         }
       ],
       sections: [
         {
-          title: 'Tren Penjualan 7 Hari Terakhir',
-          subtitle: `Puncak: ${dashboardStats.weeklyPeakDay} (${formatIDR(dashboardStats.weeklyPeak)})`,
-          headers: ['Hari', 'Total Omzet (IDR)', 'Status Harian', 'Metode Pembayaran'],
-          colRatios: [0.18, 0.34, 0.24, 0.24],
+          title: 'Tren Penjualan Harian (Periode Terpilih)',
+          subtitle: `Puncak: ${periodStats.chartPeakLabel} (${formatIDR(periodStats.chartPeak)})`,
+          headers: ['Hari / Tanggal', 'Total Omzet (IDR)', 'Jumlah Order', 'Metode Pembayaran'],
+          colRatios: [0.22, 0.32, 0.20, 0.26],
           rows: weeklyData.map(w => [
-            w.day,
+            `${w.day}, ${w.dateTag}`,
             formatIDR(w.amount),
-            w.isPeak ? 'PUNCAK MINGGUAN' : (w.amount > 0 ? 'Aktif Transaksi' : 'Tidak Ada Transaksi'),
+            `${w.ordersCount || 0} Order`,
             w.amount > 0 ? cleanDominantMethod : '-'
           ]),
           footerRow: [
-            'TOTAL 7 HARI',
+            'TOTAL GRAFIK',
             formatIDR(weeklyData.reduce((s, w) => s + (w.amount || 0), 0)),
-            `${dashboardStats.weeklyUnits} Pesanan (7 Hari)`,
-            `Rerata: ${formatIDR(dashboardStats.weeklyAvg)}/hari`
+            `${periodStats.chartUnits} Pesanan`,
+            `Rerata: ${formatIDR(periodStats.chartAvg)}/hari`
           ]
         },
         {
-          title: 'Daftar Transaksi & Pesanan Terbaru',
-          subtitle: `Menampilkan ${Math.min(displayOrders.length, 15)} dari ${displayOrders.length} transaksi`,
+          title: 'Daftar Transaksi & Pesanan',
+          subtitle: `Menampilkan ${Math.min(displayOrders.length, 25)} dari ${displayOrders.length} transaksi`,
           headers: ['No. Pesanan', 'Pelanggan', 'Produk & Ukuran', 'Metode Bayar', 'Status Bayar', 'Total Nominal'],
           colRatios: [0.15, 0.19, 0.27, 0.14, 0.11, 0.14],
-          rows: displayOrders.slice(0, 15).map(ord => [
+          rows: displayOrders.slice(0, 25).map(ord => [
             `#${ord.order_number}`,
             ord.recipient_name || 'Pelanggan',
             `${ord.items?.[0]?.product_name || ord.product_name || 'Sepatu Barokah'} (EU ${ord.items?.[0]?.size || ord.size || '42'})`,
@@ -710,7 +1011,7 @@ export const AdminDashboard = ({ initialNav = 'dashboard' }) => {
           colWidths: [28, 26, 26, 26],
           rows: [
             [{ v: 'TOKO BAROKAH SHOES — LAPORAN EKSEKUTIF DASHBOARD ADMIN', s: 1 }],
-            [{ v: `Periode: ${timeframeLabel} (${todayDateStr}) | Dicetak: ${new Date().toLocaleString('id-ID')}`, s: 2 }],
+            [{ v: `Periode: ${timeframeLabel} | Dicetak: ${new Date().toLocaleString('id-ID')}`, s: 2 }],
             [],
             [
               { v: 'INDIKATOR KPI UTAMA', s: 3 },
@@ -726,22 +1027,22 @@ export const AdminDashboard = ({ initialNav = 'dashboard' }) => {
             ]),
             [],
             [
-              { v: 'HARI (7 HARI TERAKHIR)', s: 3 },
+              { v: 'TANGGAL', s: 3 },
               { v: 'OMZET HARIAN (IDR)', s: 3 },
-              { v: 'STATUS', s: 3 },
+              { v: 'JUMLAH ORDER', s: 3 },
               { v: 'METODE DOMINAN', s: 3 }
             ],
             ...weeklyData.map(w => [
-              { v: w.day, s: 4 },
+              { v: `${w.day}, ${w.dateTag}`, s: 4 },
               { v: Number(w.amount) || 0, s: 6 },
-              { v: w.isPeak ? 'Puncak Penjualan' : (w.amount > 0 ? 'Aktif Transaksi' : '-'), s: 4 },
+              { v: `${w.ordersCount || 0} Order`, s: 4 },
               { v: w.amount > 0 ? cleanDominantMethod : '-', s: 4 }
             ]),
             [
-              { v: 'TOTAL 7 HARI', s: 5 },
+              { v: 'TOTAL PERIODE GRAFIK', s: 5 },
               { v: weeklyData.reduce((s, w) => s + (Number(w.amount) || 0), 0), s: 7 },
-              { v: `${dashboardStats.weeklyUnits} Pesanan`, s: 5 },
-              { v: `Rerata: ${formatIDR(dashboardStats.weeklyAvg)}`, s: 5 }
+              { v: `${periodStats.chartUnits} Pesanan`, s: 5 },
+              { v: `Rerata: ${formatIDR(periodStats.chartAvg)}`, s: 5 }
             ]
           ]
         },
@@ -749,7 +1050,7 @@ export const AdminDashboard = ({ initialNav = 'dashboard' }) => {
           name: 'Daftar Pesanan',
           colWidths: [18, 24, 18, 34, 12, 18, 18, 18, 20],
           rows: [
-            [{ v: 'DAFTAR TRANSAKSI PESANAN TOKO BAROKAH SHOES', s: 1 }],
+            [{ v: `DAFTAR TRANSAKSI PESANAN (${timeframeLabel.toUpperCase()})`, s: 1 }],
             [],
             [
               { v: 'NO. PESANAN', s: 3 },
@@ -803,7 +1104,7 @@ export const AdminDashboard = ({ initialNav = 'dashboard' }) => {
         store: 'Toko Barokah Shoes',
         exportedAt: new Date().toISOString(),
         timeframe: timeframeLabel,
-        stats: dashboardStats,
+        stats: periodStats,
         orders: displayOrders
       }, null, 2)], { type: 'application/json' });
       triggerBlobDownload(jsonBlob, `${baseFilename}.json`);
@@ -817,7 +1118,7 @@ export const AdminDashboard = ({ initialNav = 'dashboard' }) => {
   };
 
   return (
-    <div style={{ 
+    <div className="admin-shell" style={{ 
       backgroundColor: C.bgPage, 
       color: C.textMain, 
       minHeight: '100vh', 
@@ -826,10 +1127,19 @@ export const AdminDashboard = ({ initialNav = 'dashboard' }) => {
       backgroundImage: 'radial-gradient(at 0% 0%, rgba(5, 150, 105, 0.03) 0px, transparent 50%), radial-gradient(at 100% 0%, rgba(37, 99, 235, 0.03) 0px, transparent 50%)'
     }}>
       
+      {/* Mobile Sidebar Backdrop */}
+      {mobileSidebarOpen && (
+        <div
+          className="no-print admin-sidebar-backdrop"
+          onClick={() => setMobileSidebarOpen(false)}
+          aria-hidden="true"
+        />
+      )}
+
       {/* ============================================================== */}
-      {/* 1. SIDEBAR (Width: 260px Clean White Architecture)             */}
+      {/* 1. SIDEBAR (Width: 260px Clean White / Mobile Drawer)          */}
       {/* ============================================================== */}
-      <aside className="no-print" style={{
+      <aside className={`no-print admin-sidebar ${mobileSidebarOpen ? 'is-open' : ''}`} style={{
         width: '260px',
         flexShrink: 0,
         backgroundColor: C.card,
@@ -850,26 +1160,37 @@ export const AdminDashboard = ({ initialNav = 'dashboard' }) => {
           
           {/* Brand Header */}
           <div style={{ padding: '24px 20px', borderBottom: `1px solid ${C.border}`, display: 'flex', flexDirection: 'column', gap: '8px' }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-              <div style={{
-                width: '36px',
-                height: '36px',
-                borderRadius: '8px',
-                background: 'linear-gradient(135deg, #059669 0%, #2563EB 100%)',
-                color: '#FFFFFF',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                fontWeight: 900,
-                fontSize: '1.25rem',
-                fontFamily: 'var(--font-heading)',
-                boxShadow: '0 4px 10px rgba(5, 150, 105, 0.25)'
-              }}>
-                B
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                <div style={{
+                  width: '36px',
+                  height: '36px',
+                  borderRadius: '8px',
+                  background: 'linear-gradient(135deg, #059669 0%, #2563EB 100%)',
+                  color: '#FFFFFF',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  fontWeight: 900,
+                  fontSize: '1.25rem',
+                  fontFamily: 'var(--font-heading)',
+                  boxShadow: '0 4px 10px rgba(5, 150, 105, 0.25)'
+                }}>
+                  B
+                </div>
+                <span style={{ fontSize: '1.2rem', fontWeight: 900, letterSpacing: '0.02em', textTransform: 'uppercase', color: C.textMain, fontFamily: 'var(--font-heading)' }}>
+                  BAROKAH<span style={{ color: C.emerald }}>.</span>
+                </span>
               </div>
-              <span style={{ fontSize: '1.2rem', fontWeight: 900, letterSpacing: '0.02em', textTransform: 'uppercase', color: C.textMain, fontFamily: 'var(--font-heading)' }}>
-                BAROKAH<span style={{ color: C.emerald }}>.</span>
-              </span>
+
+              <button
+                type="button"
+                className="admin-sidebar-close"
+                onClick={() => setMobileSidebarOpen(false)}
+                aria-label="Tutup menu sidebar"
+              >
+                <X size={18} />
+              </button>
             </div>
 
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginTop: '2px' }}>
@@ -901,7 +1222,10 @@ export const AdminDashboard = ({ initialNav = 'dashboard' }) => {
                 <button
                   key={item.id}
                   type="button"
-                  onClick={() => setActiveNav(item.id)}
+                  onClick={() => {
+                    setActiveNav(item.id);
+                    setMobileSidebarOpen(false);
+                  }}
                   style={{
                     display: 'flex',
                     alignItems: 'center',
@@ -1057,7 +1381,7 @@ export const AdminDashboard = ({ initialNav = 'dashboard' }) => {
       <div className="admin-main-wrapper" style={{ marginLeft: '260px', flex: 1, display: 'flex', flexDirection: 'column', minWidth: 0 }}>
         
         {/* Top Header Bar */}
-        <header className="no-print" style={{
+        <header className="no-print admin-header" style={{
           height: '64px',
           borderBottom: `1px solid ${C.border}`,
           backgroundColor: 'rgba(255, 255, 255, 0.94)',
@@ -1073,18 +1397,28 @@ export const AdminDashboard = ({ initialNav = 'dashboard' }) => {
           gap: '24px',
           boxShadow: '0 1px 3px rgba(15, 23, 42, 0.03)'
         }}>
-          {/* Left: Breadcrumbs */}
-          <div>
-            <h1 style={{ fontSize: '0.98rem', fontWeight: 800, color: C.textMain, margin: 0 }}>
-              {sidebarItems.find(s => s.id === activeNav)?.label || 'Dashboard Utama'}
-            </h1>
-            <p style={{ fontSize: '0.68rem', color: C.textMuted, fontFamily: 'var(--font-mono)', margin: '2px 0 0' }}>
-              Admin / Ringkasan Operasional Toko • <span style={{ color: C.emeraldText, fontWeight: 600 }}>{todayDateStr}</span>
-            </p>
+          {/* Left: Mobile Hamburger + Breadcrumbs */}
+          <div style={{ display: 'flex', alignItems: 'center', gap: '10px', minWidth: 0 }}>
+            <button
+              type="button"
+              className="admin-mobile-menu-btn"
+              onClick={() => setMobileSidebarOpen(true)}
+              aria-label="Buka menu admin"
+            >
+              <Menu size={20} />
+            </button>
+            <div className="admin-header-title" style={{ minWidth: 0 }}>
+              <h1 style={{ fontSize: '0.98rem', fontWeight: 800, color: C.textMain, margin: 0, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                {sidebarItems.find(s => s.id === activeNav)?.label || 'Dashboard Utama'}
+              </h1>
+              <p className="admin-header-subtitle" style={{ fontSize: '0.68rem', color: C.textMuted, fontFamily: 'var(--font-mono)', margin: '2px 0 0' }}>
+                Admin / Ringkasan Operasional Toko • <span style={{ color: C.emeraldText, fontWeight: 600 }}>{todayDateStr}</span>
+              </p>
+            </div>
           </div>
 
           {/* Center: Search Input with ⌘K Badge */}
-          <div style={{ position: 'relative', width: '380px' }}>
+          <div className="admin-header-search" style={{ position: 'relative', width: '380px' }}>
             <Search size={15} style={{ position: 'absolute', left: '12px', top: '50%', transform: 'translateY(-50%)', color: C.textMuted }} />
             <input
               type="text"
@@ -1130,9 +1464,9 @@ export const AdminDashboard = ({ initialNav = 'dashboard' }) => {
           </div>
 
           {/* Right: Live Connection, Notification & Action CTA */}
-          <div style={{ display: 'flex', alignItems: 'center', gap: '14px' }}>
+          <div className="admin-header-actions" style={{ display: 'flex', alignItems: 'center', gap: '14px', flexShrink: 0 }}>
             {/* Live Sync Status */}
-            <div style={{
+            <div className="admin-supabase-badge" style={{
               display: 'flex',
               alignItems: 'center',
               gap: '8px',
@@ -1157,6 +1491,7 @@ export const AdminDashboard = ({ initialNav = 'dashboard' }) => {
             {/* Notification Bell */}
             <button
               type="button"
+              className="admin-bell-btn"
               onClick={() => toast('Tidak ada notifikasi sistem baru')}
               style={{
                 position: 'relative',
@@ -1206,6 +1541,7 @@ export const AdminDashboard = ({ initialNav = 'dashboard' }) => {
             {/* Tambah Produk Button */}
             <button
               type="button"
+              className="admin-add-product-btn"
               onClick={() => {
                 setActiveNav('products');
                 toast.success('Buka Form Tambah Produk Siluet Baru');
@@ -1230,12 +1566,15 @@ export const AdminDashboard = ({ initialNav = 'dashboard' }) => {
               onMouseEnter={(e) => e.currentTarget.style.transform = 'translateY(-1px)'}
               onMouseLeave={(e) => e.currentTarget.style.transform = 'none'}
             >
-              <Plus size={15} strokeWidth={3} /> Tambah Produk
+              <Plus size={15} strokeWidth={3} />
+              <span className="admin-btn-label-full">Tambah Produk</span>
+              <span className="admin-btn-label-short">Produk</span>
             </button>
 
             {/* Lihat Toko Button */}
             <Link
               to="/"
+              className="admin-store-link"
               style={{
                 display: 'inline-flex',
                 alignItems: 'center',
@@ -1268,28 +1607,30 @@ export const AdminDashboard = ({ initialNav = 'dashboard' }) => {
         {/* ============================================================== */}
         {/* 3. MAIN DASHBOARD CONTENT (Active Section: DASHBOARD)          */}
         {/* ============================================================== */}
-        <main style={{ padding: '32px', flex: 1, display: 'flex', flexDirection: 'column', gap: '32px' }}>
+        <main className="admin-main-content" style={{ padding: '32px', flex: 1, display: 'flex', flexDirection: 'column', gap: '32px' }}>
           
           {activeNav === 'dashboard' ? (
             <>
-              <div className="screen-report-only" style={{ display: 'flex', flexDirection: 'column', gap: '32px' }}>
+              <div className="screen-report-only admin-dashboard-stack" style={{ display: 'flex', flexDirection: 'column', gap: '32px' }}>
               {/* Header Greeting & Timeframe Filter */}
-              <section style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '16px', paddingBottom: '16px', borderBottom: `1px solid ${C.border}` }}>
+              <section className="admin-greeting-section" style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'flex-start', justifyContent: 'space-between', gap: '16px', paddingBottom: '16px', borderBottom: `1px solid ${C.border}` }}>
                 <div>
-                  <h2 style={{ fontSize: '1.6rem', fontWeight: 900, color: C.textHead, margin: 0, display: 'flex', alignItems: 'center', gap: '10px' }}>
+                  <h2 className="admin-greeting-title" style={{ fontSize: '1.6rem', fontWeight: 900, color: C.textHead, margin: 0, display: 'flex', alignItems: 'center', gap: '10px' }}>
                     Selamat Datang, {displayName} <span style={{ fontSize: '1.4rem' }}>👋</span>
                   </h2>
-                  <p style={{ fontSize: '0.82rem', color: C.textMuted, margin: '6px 0 0' }}>
-                    Ringkasan performa toko hari ini • <span style={{ color: C.emerald, fontWeight: 700, fontFamily: 'var(--font-mono)' }}>{todayDateStr}</span>
+                  <p className="admin-greeting-subtitle" style={{ fontSize: '0.82rem', color: C.textMuted, margin: '6px 0 0' }}>
+                    Periode aktif: <span style={{ color: C.emerald, fontWeight: 700, fontFamily: 'var(--font-mono)' }}>{dateBounds.label}</span>
                   </p>
                 </div>
 
-                <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-                  {/* Timeframe selector */}
-                  <div style={{ display: 'flex', backgroundColor: C.card, border: `1px solid ${C.border}`, borderRadius: '8px', padding: '4px', gap: '4px', boxShadow: C.shadowSm }}>
+                <div className="admin-greeting-actions" style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap', justifyContent: 'flex-end' }}>
+                  {/* Quick Timeframe Pills */}
+                  <div className="admin-timeframe-pills" style={{ display: 'flex', flexWrap: 'wrap', backgroundColor: C.card, border: `1px solid ${C.border}`, borderRadius: '8px', padding: '4px', gap: '4px', boxShadow: C.shadowSm }}>
                     {[
+                      { id: 'all', label: 'Semua' },
                       { id: 'month', label: 'Bulan Ini' },
                       { id: 'week', label: '7 Hari' },
+                      { id: 'yesterday', label: 'Kemarin' },
                       { id: 'today', label: 'Hari Ini' }
                     ].map(t => (
                       <button
@@ -1297,10 +1638,12 @@ export const AdminDashboard = ({ initialNav = 'dashboard' }) => {
                         type="button"
                         onClick={() => {
                           setTimeframe(t.id);
+                          setStartDate('');
+                          setEndDate('');
                           toast.success(`Filter periode: ${t.label}`);
                         }}
                         style={{
-                          padding: '6px 14px',
+                          padding: '6px 12px',
                           borderRadius: '6px',
                           border: 'none',
                           fontSize: '0.72rem',
@@ -1315,6 +1658,109 @@ export const AdminDashboard = ({ initialNav = 'dashboard' }) => {
                         {t.label}
                       </button>
                     ))}
+                  </div>
+
+                  {/* Adjust Tanggal (Date Range Picker) */}
+                  <div
+                    className="admin-date-adjuster"
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: '6px',
+                      backgroundColor: timeframe === 'custom' ? C.emeraldLight : C.card,
+                      border: `1px solid ${timeframe === 'custom' ? C.emeraldBorder : C.borderDark}`,
+                      borderRadius: '8px',
+                      padding: '4px 10px',
+                      boxShadow: C.shadowSm,
+                      flexWrap: 'wrap'
+                    }}
+                  >
+                    <Calendar size={14} color={timeframe === 'custom' ? C.emeraldText : C.textMuted} style={{ flexShrink: 0 }} />
+                    <input
+                      type="date"
+                      aria-label="Dari tanggal"
+                      title="Dari tanggal"
+                      max={todayYMD}
+                      value={startDate}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setStartDate(val);
+                        if (val) {
+                          setTimeframe('custom');
+                          if (endDate && val > endDate) setEndDate(val);
+                        } else if (!endDate) {
+                          setTimeframe('all');
+                        }
+                      }}
+                      style={{
+                        border: 'none',
+                        background: 'transparent',
+                        fontSize: '0.72rem',
+                        fontFamily: 'var(--font-mono)',
+                        fontWeight: 700,
+                        color: C.textMain,
+                        outline: 'none',
+                        cursor: 'pointer',
+                        padding: '3px 2px'
+                      }}
+                    />
+                    <span style={{ fontSize: '0.7rem', fontFamily: 'var(--font-mono)', color: C.textMuted, fontWeight: 700 }}>s/d</span>
+                    <input
+                      type="date"
+                      aria-label="Sampai tanggal"
+                      title="Sampai tanggal"
+                      max={todayYMD}
+                      min={startDate || undefined}
+                      value={endDate}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setEndDate(val);
+                        if (val) {
+                          setTimeframe('custom');
+                          if (startDate && val < startDate) setStartDate(val);
+                        } else if (!startDate) {
+                          setTimeframe('all');
+                        }
+                      }}
+                      style={{
+                        border: 'none',
+                        background: 'transparent',
+                        fontSize: '0.72rem',
+                        fontFamily: 'var(--font-mono)',
+                        fontWeight: 700,
+                        color: C.textMain,
+                        outline: 'none',
+                        cursor: 'pointer',
+                        padding: '3px 2px'
+                      }}
+                    />
+                    {(startDate || endDate || timeframe === 'custom') && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setStartDate('');
+                          setEndDate('');
+                          setTimeframe('all');
+                          toast.success('Filter tanggal direset ke Semua Waktu');
+                        }}
+                        title="Reset Tanggal"
+                        style={{
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                          width: '20px',
+                          height: '20px',
+                          borderRadius: '4px',
+                          border: 'none',
+                          backgroundColor: '#FFFFFF',
+                          color: C.redText,
+                          cursor: 'pointer',
+                          padding: 0
+                        }}
+                      >
+                        <X size={12} />
+                      </button>
+                    )}
                   </div>
 
                   {/* Export Report Multi-Format Dropdown */}
@@ -1437,9 +1883,9 @@ export const AdminDashboard = ({ initialNav = 'dashboard' }) => {
               </section>
 
               {/* 4 KPI Stat Cards */}
-              <section style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: '18px' }}>
+              <section className="admin-kpi-grid" style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: '18px' }}>
                 {/* KPI 1: Total Omzet */}
-                <div style={kpiCardStyle}>
+                <div className="admin-kpi-card" style={kpiCardStyle}>
                   <div style={kpiHeaderRow}>
                     <span>TOTAL OMZET</span>
                     <span style={{ padding: '6px', borderRadius: '8px', backgroundColor: C.emeraldLight, color: C.emerald }}>
@@ -1447,23 +1893,28 @@ export const AdminDashboard = ({ initialNav = 'dashboard' }) => {
                     </span>
                   </div>
                   <div style={{ marginTop: '14px' }}>
-                    <p style={{ fontSize: '1.75rem', fontWeight: 900, color: C.textHead, fontFamily: 'var(--font-mono)', letterSpacing: '-0.02em', margin: 0 }}>
-                      {statsLoading ? '...' : formatIDR(dashboardStats.totalRevenue)}
+                    <p className="admin-kpi-value" style={{ fontSize: '1.75rem', fontWeight: 900, color: C.textHead, fontFamily: 'var(--font-mono)', letterSpacing: '-0.02em', margin: 0 }}>
+                      {statsLoading ? '...' : formatIDR(periodStats.totalRevenue)}
                     </p>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginTop: '8px' }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginTop: '8px', flexWrap: 'wrap' }}>
                       <span style={{ fontSize: '0.68rem', fontFamily: 'var(--font-mono)', fontWeight: 800, color: C.emeraldText, backgroundColor: C.emeraldLight, padding: '2px 8px', borderRadius: '4px', border: `1px solid ${C.emeraldBorder}` }}>
-                        Live Data
+                        {dateBounds.shortLabel}
                       </span>
-                      <span style={{ fontSize: '0.72rem', color: C.textMuted }}>dari Supabase</span>
+                      <span style={{ fontSize: '0.72rem', color: C.textMuted }}>{periodStats.completedCount} lunas/proses</span>
                     </div>
                   </div>
-                  <div style={kpiFooter}>
-                    Dari <strong style={{ color: C.textSub }}>{statsLoading ? '...' : dashboardStats.totalOrders}</strong> pesanan
+                  <div style={{ ...kpiFooter, flexWrap: 'wrap', gap: '4px' }}>
+                    <span>Dari <strong style={{ color: C.textSub }}>{statsLoading ? '...' : periodStats.totalOrders}</strong> pesanan</span>
+                    {periodStats.pendingRevenue > 0 && (
+                      <span style={{ color: C.amberText, fontWeight: 700 }}>
+                        Pending: {formatIDR(periodStats.pendingRevenue)}
+                      </span>
+                    )}
                   </div>
                 </div>
 
                 {/* KPI 2: Total Pesanan */}
-                <div style={kpiCardStyle}>
+                <div className="admin-kpi-card" style={kpiCardStyle}>
                   <div style={kpiHeaderRow}>
                     <span>TOTAL PESANAN</span>
                     <span style={{ padding: '6px', borderRadius: '8px', backgroundColor: C.blueLight, color: C.blue }}>
@@ -1471,24 +1922,24 @@ export const AdminDashboard = ({ initialNav = 'dashboard' }) => {
                     </span>
                   </div>
                   <div style={{ marginTop: '14px' }}>
-                    <p style={{ fontSize: '1.75rem', fontWeight: 900, color: C.textHead, fontFamily: 'var(--font-mono)', letterSpacing: '-0.02em', margin: 0 }}>
-                      {statsLoading ? '...' : dashboardStats.totalOrders.toLocaleString('id-ID')} <span style={{ fontSize: '0.85rem', fontWeight: 500, color: C.textMuted }}>Order</span>
+                    <p className="admin-kpi-value" style={{ fontSize: '1.75rem', fontWeight: 900, color: C.textHead, fontFamily: 'var(--font-mono)', letterSpacing: '-0.02em', margin: 0 }}>
+                      {statsLoading ? '...' : periodStats.totalOrders.toLocaleString('id-ID')} <span style={{ fontSize: '0.85rem', fontWeight: 500, color: C.textMuted }}>Order</span>
                     </p>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginTop: '8px' }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginTop: '8px', flexWrap: 'wrap' }}>
                       <span style={{ fontSize: '0.68rem', fontFamily: 'var(--font-mono)', fontWeight: 800, color: C.blueText, backgroundColor: C.blueLight, padding: '2px 8px', borderRadius: '4px', border: `1px solid ${C.blueBorder}` }}>
-                        +{statsLoading ? '...' : dashboardStats.todayOrders} Hari Ini
+                        {timeframe === 'all' ? `+${statsLoading ? '...' : dashboardStats.todayOrders} Hari Ini` : `${periodStats.completedCount} Selesai`}
                       </span>
                       <span style={{ fontSize: '0.72rem', color: C.textMuted }}>Live Data</span>
                     </div>
                   </div>
                   <div style={kpiFooter}>
-                    <span style={{ color: C.textMuted }}>{statsLoading ? '...' : dashboardStats.pendingVerification} Menunggu Verif</span>
+                    <span style={{ color: C.textMuted }}>{statsLoading ? '...' : periodStats.pendingVerification} Menunggu Verif</span>
                     <span style={{ color: C.emerald, fontWeight: 700 }}>Live DB</span>
                   </div>
                 </div>
 
                 {/* KPI 3: Produk Aktif */}
-                <div style={kpiCardStyle}>
+                <div className="admin-kpi-card" style={kpiCardStyle}>
                   <div style={kpiHeaderRow}>
                     <span>PRODUK AKTIF</span>
                     <span style={{ padding: '6px', borderRadius: '8px', backgroundColor: C.tealLight, color: C.teal }}>
@@ -1496,10 +1947,10 @@ export const AdminDashboard = ({ initialNav = 'dashboard' }) => {
                     </span>
                   </div>
                   <div style={{ marginTop: '14px' }}>
-                    <p style={{ fontSize: '1.75rem', fontWeight: 900, color: C.textHead, fontFamily: 'var(--font-mono)', letterSpacing: '-0.02em', margin: 0 }}>
+                    <p className="admin-kpi-value" style={{ fontSize: '1.75rem', fontWeight: 900, color: C.textHead, fontFamily: 'var(--font-mono)', letterSpacing: '-0.02em', margin: 0 }}>
                       {statsLoading ? '...' : dashboardStats.activeProducts} <span style={{ fontSize: '0.85rem', fontWeight: 500, color: C.textMuted }}>Aktif</span>
                     </p>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginTop: '8px' }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginTop: '8px', flexWrap: 'wrap' }}>
                       <span style={{ fontSize: '0.68rem', fontFamily: 'var(--font-mono)', fontWeight: 700, color: C.textSub, backgroundColor: C.surface, padding: '2px 8px', borderRadius: '4px', border: `1px solid ${C.border}` }}>
                         {statsLoading ? '...' : dashboardStats.totalVariantSkus} SKU Ukuran
                       </span>
@@ -1513,7 +1964,7 @@ export const AdminDashboard = ({ initialNav = 'dashboard' }) => {
                 </div>
 
                 {/* KPI 4: Total Pelanggan */}
-                <div style={kpiCardStyle}>
+                <div className="admin-kpi-card" style={kpiCardStyle}>
                   <div style={kpiHeaderRow}>
                     <span>TOTAL PELANGGAN</span>
                     <span style={{ padding: '6px', borderRadius: '8px', backgroundColor: '#F5F3FF', color: '#7C3AED' }}>
@@ -1521,12 +1972,12 @@ export const AdminDashboard = ({ initialNav = 'dashboard' }) => {
                     </span>
                   </div>
                   <div style={{ marginTop: '14px' }}>
-                    <p style={{ fontSize: '1.75rem', fontWeight: 900, color: C.textHead, fontFamily: 'var(--font-mono)', letterSpacing: '-0.02em', margin: 0 }}>
+                    <p className="admin-kpi-value" style={{ fontSize: '1.75rem', fontWeight: 900, color: C.textHead, fontFamily: 'var(--font-mono)', letterSpacing: '-0.02em', margin: 0 }}>
                       {statsLoading ? '...' : dashboardStats.totalCustomers.toLocaleString('id-ID')} <span style={{ fontSize: '0.85rem', fontWeight: 500, color: C.textMuted }}>Akun</span>
                     </p>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginTop: '8px' }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginTop: '8px', flexWrap: 'wrap' }}>
                       <span style={{ fontSize: '0.68rem', fontFamily: 'var(--font-mono)', fontWeight: 800, color: C.emeraldText, backgroundColor: C.emeraldLight, padding: '2px 8px', borderRadius: '4px', border: `1px solid ${C.emeraldBorder}` }}>
-                        +{statsLoading ? '...' : dashboardStats.newCustomersThisMonth} Bulan Ini
+                        +{statsLoading ? '...' : periodStats.newCustomersInPeriod} {timeframe === 'all' ? 'Bulan Ini' : 'Periode Ini'}
                       </span>
                       <span style={{ fontSize: '0.72rem', color: C.textMuted }}>Member Baru</span>
                     </div>
@@ -1538,22 +1989,22 @@ export const AdminDashboard = ({ initialNav = 'dashboard' }) => {
               </section>
 
               {/* Middle Section: 7-Day Chart (8 cols) & Verification/Stock (4 cols) */}
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(12, 1fr)', gap: '28px' }}>
+              <div className="admin-mid-grid" style={{ display: 'grid', gridTemplateColumns: 'repeat(12, 1fr)', gap: '28px' }}>
                 
                 {/* Left 8 Cols: Sales Trend Bar Chart */}
-                <div style={{ gridColumn: 'span 8', backgroundColor: C.card, border: `1px solid ${C.border}`, borderRadius: '14px', padding: '24px', display: 'flex', flexDirection: 'column', justifyContent: 'space-between', boxShadow: C.shadowMd }}>
+                <div className="admin-chart-col" style={{ gridColumn: 'span 8', backgroundColor: C.card, border: `1px solid ${C.border}`, borderRadius: '14px', padding: '24px', display: 'flex', flexDirection: 'column', justifyContent: 'space-between', boxShadow: C.shadowMd }}>
                   <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', paddingBottom: '20px', borderBottom: `1px solid ${C.border}`, gap: '14px' }}>
                     <div>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
                         <h3 style={{ fontSize: '1rem', fontWeight: 800, color: C.textHead, margin: 0 }}>
-                          Grafik Penjualan 7 Hari Terakhir
+                          {timeframe === 'custom' ? `Grafik Penjualan (${dateBounds.shortLabel})` : 'Grafik Penjualan 7 Hari Terakhir'}
                         </h3>
                         <span style={{ fontSize: '9px', fontFamily: 'var(--font-mono)', fontWeight: 800, backgroundColor: C.blueLight, color: C.blueText, padding: '2px 7px', borderRadius: '4px', border: `1px solid ${C.blueBorder}` }}>
                           LIVE DATA
                         </span>
                       </div>
                       <p style={{ fontSize: '0.75rem', color: C.textMuted, margin: '4px 0 0' }}>
-                        Rata-rata penjualan harian: <strong style={{ color: C.textMain, fontFamily: 'var(--font-mono)' }}>Rp 48.970.000</strong>
+                        Rata-rata omzet harian: <strong style={{ color: C.textMain, fontFamily: 'var(--font-mono)' }}>{statsLoading ? '...' : formatIDR(periodStats.chartAvg)}</strong>
                       </p>
                     </div>
 
@@ -1581,13 +2032,13 @@ export const AdminDashboard = ({ initialNav = 'dashboard' }) => {
                         <div style={{ borderBottom: `1px solid ${C.border}`, width: '100%' }} />
                       </div>
 
-                      {/* Render 7 Days Bars */}
+                      {/* Render Daily Bars */}
                       {weeklyData.map((bar, idx) => {
                         const isHovered = hoveredBarIndex === idx;
 
                         return (
                           <div 
-                            key={bar.day} 
+                            key={bar.key || bar.day} 
                             style={{ flex: 1, display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '8px', zIndex: 10, cursor: 'pointer' }}
                             onMouseEnter={() => setHoveredBarIndex(idx)}
                             onMouseLeave={() => setHoveredBarIndex(null)}
@@ -1623,9 +2074,14 @@ export const AdminDashboard = ({ initialNav = 'dashboard' }) => {
                               transition: 'all 0.25s ease'
                             }} />
 
-                            <span style={{ fontSize: '0.75rem', fontFamily: 'var(--font-mono)', fontWeight: bar.isPeak ? 800 : 600, color: bar.isPeak ? C.emerald : C.textSub }}>
-                              {bar.day}
-                            </span>
+                            <div style={{ textAlign: 'center', lineHeight: 1.15 }}>
+                              <span style={{ display: 'block', fontSize: '0.72rem', fontFamily: 'var(--font-mono)', fontWeight: bar.isPeak ? 800 : 600, color: bar.isPeak ? C.emerald : C.textSub }}>
+                                {bar.day}
+                              </span>
+                              <span style={{ display: 'block', fontSize: '9px', fontFamily: 'var(--font-mono)', color: bar.isPeak ? C.emeraldText : C.textMuted }}>
+                                {bar.dateTag}
+                              </span>
+                            </div>
                           </div>
                         );
                       })}
@@ -1633,24 +2089,24 @@ export const AdminDashboard = ({ initialNav = 'dashboard' }) => {
                   </div>
 
                   {/* Chart Footer Summary Cards */}
-                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '14px', paddingTop: '16px', borderTop: `1px solid ${C.border}`, textAlign: 'center' }}>
+                  <div className="admin-chart-stats" style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '14px', paddingTop: '16px', borderTop: `1px solid ${C.border}`, textAlign: 'center' }}>
                     <div style={{ padding: '12px', borderRadius: '8px', backgroundColor: C.surface, border: `1px solid ${C.border}` }}>
-                      <span style={{ fontSize: '10px', fontFamily: 'var(--font-mono)', color: C.textMuted, textTransform: 'uppercase', fontWeight: 700 }}>Tertinggi ({dashboardStats.weeklyPeakDay})</span>
-                      <p style={{ margin: '4px 0 0', fontSize: '0.92rem', fontWeight: 800, fontFamily: 'var(--font-mono)', color: C.emerald }}>{statsLoading ? '...' : formatIDR(dashboardStats.weeklyPeak)}</p>
+                      <span style={{ fontSize: '10px', fontFamily: 'var(--font-mono)', color: C.textMuted, textTransform: 'uppercase', fontWeight: 700 }}>Tertinggi ({periodStats.chartPeakLabel})</span>
+                      <p style={{ margin: '4px 0 0', fontSize: '0.92rem', fontWeight: 800, fontFamily: 'var(--font-mono)', color: C.emerald }}>{statsLoading ? '...' : formatIDR(periodStats.chartPeak)}</p>
                     </div>
                     <div style={{ padding: '12px', borderRadius: '8px', backgroundColor: C.surface, border: `1px solid ${C.border}` }}>
-                      <span style={{ fontSize: '10px', fontFamily: 'var(--font-mono)', color: C.textMuted, textTransform: 'uppercase', fontWeight: 700 }}>Order 7 Hari</span>
-                      <p style={{ margin: '4px 0 0', fontSize: '0.92rem', fontWeight: 800, fontFamily: 'var(--font-mono)', color: C.textMain }}>{statsLoading ? '...' : dashboardStats.weeklyUnits} Order</p>
+                      <span style={{ fontSize: '10px', fontFamily: 'var(--font-mono)', color: C.textMuted, textTransform: 'uppercase', fontWeight: 700 }}>Order Rentang Ini</span>
+                      <p style={{ margin: '4px 0 0', fontSize: '0.92rem', fontWeight: 800, fontFamily: 'var(--font-mono)', color: C.textMain }}>{statsLoading ? '...' : periodStats.chartUnits} Order</p>
                     </div>
                     <div style={{ padding: '12px', borderRadius: '8px', backgroundColor: C.surface, border: `1px solid ${C.border}` }}>
                       <span style={{ fontSize: '10px', fontFamily: 'var(--font-mono)', color: C.textMuted, textTransform: 'uppercase', fontWeight: 700 }}>Metode Dominan</span>
-                      <p style={{ margin: '4px 0 0', fontSize: '0.92rem', fontWeight: 800, fontFamily: 'var(--font-mono)', color: C.blue }}>{statsLoading ? '...' : dashboardStats.dominantPaymentMethod}</p>
+                      <p style={{ margin: '4px 0 0', fontSize: '0.92rem', fontWeight: 800, fontFamily: 'var(--font-mono)', color: C.blue }}>{statsLoading ? '...' : formatPaymentMethodLabel(periodStats.dominantPaymentMethod)}</p>
                     </div>
                   </div>
                 </div>
 
                 {/* Right 4 Cols: Verifikasi Manual & Alert Stok */}
-                <div style={{ gridColumn: 'span 4', display: 'flex', flexDirection: 'column', gap: '24px' }}>
+                <div className="admin-widgets-col" style={{ gridColumn: 'span 4', display: 'flex', flexDirection: 'column', gap: '24px' }}>
                   
                   {/* Widget 1: Verifikasi Pembayaran Manual */}
                   <div style={{ backgroundColor: C.card, border: `1px solid ${C.border}`, borderRadius: '14px', padding: '20px', boxShadow: C.shadowMd }}>
@@ -1802,7 +2258,7 @@ export const AdminDashboard = ({ initialNav = 'dashboard' }) => {
               </div>
 
               {/* Bottom Section: Daftar Pesanan Terbaru Table */}
-              <div style={{ backgroundColor: C.card, border: `1px solid ${C.border}`, borderRadius: '14px', padding: '24px', boxShadow: C.shadowMd }}>
+              <div className="admin-orders-card" style={{ backgroundColor: C.card, border: `1px solid ${C.border}`, borderRadius: '14px', padding: '24px', boxShadow: C.shadowMd }}>
                 <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', paddingBottom: '16px', borderBottom: `1px solid ${C.border}`, gap: '14px' }}>
                   <div>
                     <h3 style={{ fontSize: '1rem', fontWeight: 800, color: C.textHead, margin: 0 }}>
@@ -1813,7 +2269,7 @@ export const AdminDashboard = ({ initialNav = 'dashboard' }) => {
                     </p>
                   </div>
 
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
                     <button
                       type="button"
                       onClick={() => toast('Filter status transaksi: Semua')}
@@ -1831,6 +2287,27 @@ export const AdminDashboard = ({ initialNav = 'dashboard' }) => {
                   </div>
                 </div>
 
+                {/* Mobile Search Input (shown only on mobile/tablet when header search is hidden) */}
+                <div className="admin-mobile-search" style={{ position: 'relative', marginTop: '12px' }}>
+                  <Search size={14} style={{ position: 'absolute', left: '12px', top: '50%', transform: 'translateY(-50%)', color: C.textMuted }} />
+                  <input
+                    type="text"
+                    placeholder="Cari SKU, No. Pesanan, atau Pelanggan..."
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                    style={{
+                      width: '100%',
+                      backgroundColor: C.surface,
+                      border: `1px solid ${C.border}`,
+                      borderRadius: '8px',
+                      padding: '8px 12px 8px 34px',
+                      fontSize: '0.78rem',
+                      color: C.textMain,
+                      outline: 'none'
+                    }}
+                  />
+                </div>
+
                 <div style={{ overflowX: 'auto', marginTop: '16px' }}>
                   <table style={{ width: '100%', textAlign: 'left', fontSize: '0.8rem', borderCollapse: 'collapse', fontFamily: 'var(--font-body)' }}>
                     <thead>
@@ -1846,7 +2323,38 @@ export const AdminDashboard = ({ initialNav = 'dashboard' }) => {
                       </tr>
                     </thead>
                     <tbody>
-                      {displayOrders.map((ord, idx) => (
+                      {displayOrders.length === 0 ? (
+                        <tr>
+                          <td colSpan={8} style={{ padding: '28px 16px', textAlign: 'center', color: C.textMuted, fontSize: '0.82rem' }}>
+                            Tidak ada transaksi pada periode <strong>{dateBounds.label}</strong>
+                            {searchQuery.trim() ? ` dengan kata kunci "${searchQuery}"` : ''}.
+                            <div style={{ marginTop: '10px' }}>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setTimeframe('all');
+                                  setStartDate('');
+                                  setEndDate('');
+                                  setSearchQuery('');
+                                }}
+                                style={{
+                                  padding: '6px 14px',
+                                  borderRadius: '6px',
+                                  backgroundColor: C.emeraldLight,
+                                  border: `1px solid ${C.emeraldBorder}`,
+                                  color: C.emeraldText,
+                                  fontFamily: 'var(--font-mono)',
+                                  fontSize: '0.72rem',
+                                  fontWeight: 700,
+                                  cursor: 'pointer'
+                                }}
+                              >
+                                Tampilkan Semua Tanggal
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      ) : displayOrders.map((ord, idx) => (
                         <tr 
                           key={ord.order_number || idx}
                           style={{ borderBottom: `1px solid ${C.border}`, transition: 'background-color 0.15s' }}
@@ -1968,7 +2476,7 @@ export const AdminDashboard = ({ initialNav = 'dashboard' }) => {
                       NO: BKH-DSH/{new Date().getFullYear()}/{timeframe.toUpperCase()}
                     </div>
                     <div style={{ fontSize: '0.66rem', color: '#555555', marginTop: '2px' }}>
-                      PERIODE: {timeframeLabel.toUpperCase()} ({todayDateStr})
+                      PERIODE: {timeframeLabel.toUpperCase()}
                     </div>
                   </div>
                 </div>
@@ -1976,11 +2484,11 @@ export const AdminDashboard = ({ initialNav = 'dashboard' }) => {
                 <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: '10px', margin: '16px 0' }} className="print-avoid-break">
                   <div style={{ border: '1px solid #080808', padding: '10px 12px', borderRadius: '3px', backgroundColor: '#fafafa' }}>
                     <div style={{ fontSize: '0.62rem', fontFamily: 'var(--font-mono)', color: '#666666', fontWeight: 700 }}>TOTAL OMZET</div>
-                    <div style={{ fontSize: '1.05rem', fontWeight: 900, color: '#080808', fontFamily: 'var(--font-mono)', marginTop: '4px' }}>{formatIDR(dashboardStats.totalRevenue)}</div>
+                    <div style={{ fontSize: '1.05rem', fontWeight: 900, color: '#080808', fontFamily: 'var(--font-mono)', marginTop: '4px' }}>{formatIDR(periodStats.totalRevenue)}</div>
                   </div>
                   <div style={{ border: '1px solid #080808', padding: '10px 12px', borderRadius: '3px', backgroundColor: '#fafafa' }}>
                     <div style={{ fontSize: '0.62rem', fontFamily: 'var(--font-mono)', color: '#666666', fontWeight: 700 }}>TOTAL PESANAN</div>
-                    <div style={{ fontSize: '1.05rem', fontWeight: 900, color: '#080808', fontFamily: 'var(--font-mono)', marginTop: '4px' }}>{dashboardStats.totalOrders} Pesanan</div>
+                    <div style={{ fontSize: '1.05rem', fontWeight: 900, color: '#080808', fontFamily: 'var(--font-mono)', marginTop: '4px' }}>{periodStats.totalOrders} Pesanan</div>
                   </div>
                   <div style={{ border: '1px solid #080808', padding: '10px 12px', borderRadius: '3px', backgroundColor: '#fafafa' }}>
                     <div style={{ fontSize: '0.62rem', fontFamily: 'var(--font-mono)', color: '#666666', fontWeight: 700 }}>PRODUK AKTIF</div>
