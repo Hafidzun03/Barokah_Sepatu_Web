@@ -1070,7 +1070,7 @@ export const AdminDashboard = ({ initialNav = 'dashboard' }) => {
               { v: ord.items?.[0]?.product_name || ord.product_name || 'Barokah Heritage Shoe', s: 4 },
               { v: `EU ${ord.items?.[0]?.size || ord.size || '42'}`, s: 4 },
               { v: formatPaymentMethodLabel(ord.payment_method), s: 4 },
-              { v: ord.payment_status === 'lunas' ? 'Lunas' : 'Menunggu Verifikasi', s: 4 },
+              { v: ord.payment_status === 'lunas' ? 'Lunas' : ord.payment_status === 'gagal' ? 'Batal Pesanan' : ord.payment_status === 'belum_dibayar' ? 'Belum Dibayar' : 'Menunggu Verifikasi', s: 4 },
               { v: (ord.status || 'diproses').toUpperCase(), s: 4 },
               { v: Number(ord.total_amount) || 0, s: 6 }
             ]),
@@ -2391,11 +2391,11 @@ export const AdminDashboard = ({ initialNav = 'dashboard' }) => {
                               fontSize: '10px',
                               fontFamily: 'var(--font-mono)',
                               fontWeight: 800,
-                              backgroundColor: ord.payment_status === 'lunas' ? C.emeraldLight : C.amberBg,
-                              color: ord.payment_status === 'lunas' ? C.emeraldText : C.amberText,
-                              border: `1px solid ${ord.payment_status === 'lunas' ? C.emeraldBorder : C.amberBorder}`
+                              backgroundColor: ord.payment_status === 'lunas' ? C.emeraldLight : ord.payment_status === 'gagal' ? C.redBg : C.amberBg,
+                              color: ord.payment_status === 'lunas' ? C.emeraldText : ord.payment_status === 'gagal' ? C.redText : C.amberText,
+                              border: `1px solid ${ord.payment_status === 'lunas' ? C.emeraldBorder : ord.payment_status === 'gagal' ? C.redBorder : C.amberBorder}`
                             }}>
-                              {ord.payment_status === 'lunas' ? 'Lunas' : 'Menunggu Verif'}
+                              {ord.payment_status === 'lunas' ? 'Lunas' : ord.payment_status === 'gagal' ? 'Batal Pesanan' : ord.payment_status === 'belum_dibayar' ? 'Belum Dibayar' : 'Menunggu Verif'}
                             </span>
                           </td>
                           <td style={{ padding: '14px' }}>
